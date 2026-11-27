@@ -25,8 +25,10 @@ BIT-EXACTNESS. `term_k` is NOT recomputed here -- it stays cuBLAS's einsum outpu
 the GEMM's accumulation order is untouched. Every elementwise step then rounds to
 `big_dtype` at exactly the point PyTorch does (it computes bf16 elementwise ops in
 fp32 and rounds the result), and the selection is the same exact top-m as
-`fused_topm`. The wired-in path is A/B verified against eager to produce identical
-predictions; `RESS_FUSED_ROUND=0` restores the eager round body.
+`fused_topm`. That does NOT make it bit-identical to eager: a candidate within rounding
+error of the top-m threshold can land on either side, so the two paths occasionally keep
+different blocks at the same budget -- measured at ~3 per 10^5 (query block, head) rows on
+a 100-view forward, worst dataset. `RESS_FUSED_ROUND=0` restores the eager round body.
 
 Restricted to the configuration the official recipe uses -- magnitude restore
 criterion, drift compensate, geometric/fixed schedule, no `sequential_compensate`,
@@ -40,6 +42,8 @@ exists to cut -- is unchanged. That matters disproportionately: on the eager pat
 same objective cost +5.14% forward overhead vs SparseVGGT against the recipe's +1.74%,
 which was most of what the method gained.
 """
+
+import os
 
 import torch
 
@@ -55,20 +59,30 @@ except ImportError:  # pragma: no cover
 # 1036 tokens/frame and KS_K=64 -- cannot grow without limit. Above this the dispatch
 # falls back to the eager path (`can_use` returns False); it never fails.
 #
-# 4096 (~253 views) is a DELIBERATELY CONSERVATIVE setting, not a measured cliff. The
-# kernel was verified identical to eager and still faster well past it (this
-# kernel, synthetic rows at nh=16, q=128):
+# The kernel was verified identical to eager and still faster well past 4096 (~253
+# views) (this kernel, synthetic rows at nh=16, q=128):
 #
 #     k_blk   ~views   eager      kernel     speedup
 #     4096      253    1.224 ms   0.398 ms   3.07x
 #     6476      400    2.634 ms   2.481 ms   1.06x   (pads to BLOCK=8192, 26% wasted)
 #     8192      506    3.239 ms   1.707 ms   1.90x
 #
-# So raising MAX_K to 8192 is justified by measurement if runs go past ~250 views --
-# left at 4096 since nothing here runs that wide.
-# Beyond 8192 is unmeasured: the row stops fitting in registers, so expect spills or a
-# compile failure, and the bound should stay.
-MAX_K = 4096
+# MAX_K is therefore 8192 (~506 views). Re-checked on synthetic rows (nh=16, q=128, drop
+# 0.745) against the eager round body: 0 of 2048 rows differ and every restore count
+# matches at k_blk 4048 / 4857 / 6476 / 8095 (250 / 300 / 400 / 500 views). Beyond 8192
+# the row stops fitting in registers, so expect spills or a compile failure; the bound
+# should stay.
+MAX_K = 8192
+
+# Top-m selection inside the round. Both settings return the SAME mask, bit for bit:
+#   "early"  (default) rows with cnt == 0 skip selection; cnt <= SMALL_M picks by repeated
+#            max (lowest index on ties); larger cnt bisects the key but stops as soon as a
+#            threshold splits off exactly cnt keys, instead of always walking all NBITS
+#            bits. A40, k_blk=4048: 22.1 -> 9.0 ms per call; 250-view forward
+#            37.58 -> 35.82 s. No measurable change at 100 views.
+#   "bisect" NBITS full-row counting passes per selection, always.
+SELECT_EARLY = os.environ.get("RESS_FUSED_SELECT", "early") == "early"
+SMALL_M = 8
 
 
 if HAVE_TRITON:
@@ -112,6 +126,54 @@ if HAVE_TRITON:
         return gt | (eq & (rank_eq < (m - n_gt)))
 
     @triton.jit
+    def _finish(key, valid, m, thr):
+        """The tie rule of `_select_top_m` for a given threshold `thr`."""
+        gt = (key > thr) & valid
+        n_gt = tl.sum(gt.to(tl.int32))
+        eq = (key == thr) & valid
+        rank_eq = tl.cumsum(eq.to(tl.int32), axis=0) - eq.to(tl.int32)
+        return gt | (eq & (rank_eq < (m - n_gt)))
+
+    @triton.jit
+    def _topm_iter(key, valid, m, BLOCK: tl.constexpr):
+        """Top-`m` by repeated max: each pick takes the largest remaining key, lowest index
+        among equals -- the set `_select_top_m` returns (its `eq` ranks by index)."""
+        offs = tl.arange(0, BLOCK)
+        avail = valid
+        sel = offs < 0
+        for _ in range(0, m):
+            mx = tl.max(tl.where(avail, key, 0))
+            idx = tl.min(tl.where(avail & (key == mx), offs, BLOCK))
+            hit = offs == idx
+            sel = sel | hit
+            avail = avail & (hit == 0)
+        return sel
+
+    @triton.jit
+    def _bisect_early(key, valid, m, NBITS: tl.constexpr):
+        """`_select_top_m`'s bisection, stopped once count(key >= thr) == m: the top-m set is
+        then exactly {key >= thr}, which `_finish` returns, as the full search would."""
+        thr = tl.zeros([], dtype=tl.uint32)
+        i = 0
+        found = 0
+        while (i < NBITS) & (found == 0):
+            cand = thr | (tl.full([], 1, tl.uint32) << (NBITS - 1 - i).to(tl.uint32))
+            c = tl.sum(tl.where((key >= cand) & valid, 1, 0).to(tl.int32))
+            thr = tl.where(c >= m, cand, thr)
+            found = (c == m).to(tl.int32)
+            i += 1
+        return _finish(key, valid, m, thr)
+
+    @triton.jit
+    def _select_early(key, valid, m, NBITS: tl.constexpr, BLOCK: tl.constexpr,
+                      SMALL: tl.constexpr):
+        if m <= SMALL:
+            r = _topm_iter(key, valid, m, BLOCK)
+        else:
+            r = _bisect_early(key, valid, m, NBITS)
+        return r
+
+    @triton.jit
     def _knorm_quality(G, Kk, delta_G, u, K_EPS):
         """`scoring.projected.kept_mass_norm_quality`, operation-for-operation.
 
@@ -126,7 +188,8 @@ if HAVE_TRITON:
     def _round_kernel(P, TERM_K, S_SQ, TERM_Q, DROP, PER_ITER, G_NORM, KEPT_MASS,
                       OUT_DROP, OUT_CNT, K, K_EPS,
                       BLOCK: tl.constexpr, NBITS: tl.constexpr, RAW_BF16: tl.constexpr,
-                      Q_BF16: tl.constexpr, KNORM: tl.constexpr):
+                      Q_BF16: tl.constexpr, KNORM: tl.constexpr,
+                      EARLY: tl.constexpr = False, SMALL: tl.constexpr = 8):
         row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK)
         valid = offs < K
@@ -178,7 +241,6 @@ if HAVE_TRITON:
         cnt = tl.minimum(tl.minimum(pic, n_drop), n_kept)
         cnt = tl.where(beneficial, cnt, 0)
 
-        restore = _select_top_m(_order_key(rq, NBITS), drop & valid, cnt, NBITS)
 
         # compensate_quality, then -inf off the kept-set. `ssq - 2*raw` in that order
         # under KNORM, matching eager's `s_sq - 2.0*compensate_raw_dot` -- the operand
@@ -189,9 +251,16 @@ if HAVE_TRITON:
             cq = _round_to_big(_round_to_big(2.0 * raw, RAW_BF16) - ssq, Q_BF16)
         kept = (drop == 0) & valid
         cq = tl.where(kept, cq, float("-inf"))
-        compensate = _select_top_m(_order_key(cq, NBITS), kept, cnt, NBITS)
-
-        new_drop = ((drop & (restore == 0)) | compensate) & valid
+        if EARLY:
+            new_drop = drop & valid
+            if cnt > 0:
+                restore = _select_early(_order_key(rq, NBITS), drop & valid, cnt, NBITS, BLOCK, SMALL)
+                compensate = _select_early(_order_key(cq, NBITS), kept, cnt, NBITS, BLOCK, SMALL)
+                new_drop = ((drop & (restore == 0)) | compensate) & valid
+        else:
+            restore = _select_top_m(_order_key(rq, NBITS), drop & valid, cnt, NBITS)
+            compensate = _select_top_m(_order_key(cq, NBITS), kept, cnt, NBITS)
+            new_drop = ((drop & (restore == 0)) | compensate) & valid
         tl.store(OUT_DROP + base, new_drop.to(tl.int8), mask=valid)
         tl.store(OUT_CNT + row, cnt)
 
@@ -272,6 +341,7 @@ def fused_round_step(P, term_k, s_sq, term_q, drop_mask, per_iter_count, big_dty
         NBITS=16 if q_dtype is torch.bfloat16 else 32,
         RAW_BF16=raw_dtype is torch.bfloat16, Q_BF16=q_dtype is torch.bfloat16,
         KNORM=knorm,
+        EARLY=SELECT_EARLY, SMALL=SMALL_M,
         num_warps=4,
     )
     return out_drop.view(torch.bool), out_cnt.to(torch.int64)

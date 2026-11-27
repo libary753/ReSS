@@ -105,7 +105,7 @@ To regenerate, you need CO3Dv2 and a local pytorch3d:
 ```bash
 uv pip install -e ".[calibrate]"
 # CPU-only build is enough -- pytorch3d is here for its CO3Dv2 loader.
-FORCE_CUDA=0 uv pip install --no-build-isolation "git+https://github.com/facebookresearch/pytorch3d@v0.7.8"
+FORCE_CUDA=0 uv pip install --no-build-isolation "git+https://github.com/facebookresearch/pytorch3d@v0.7.9"
 
 CO3DV2_ROOT=/path/to/co3dv2 python -m scripts.calibrate_fisher_scores \
     --backbone vggt --loss pcd

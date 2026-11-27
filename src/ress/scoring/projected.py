@@ -211,17 +211,35 @@ def kept_mass_norm_quality(G, K, delta_G, u, eps=KEPT_MASS_EPS):
     return (G.unsqueeze(-1) * u * (2.0 * K_ + u) / K_.pow(2) - delta_G) / K_new.pow(2)
 
 
+def _residual_projection(block):
+    """`diag(gamma) W_O`, the map from this block's per-head attention output to the
+    residual stream -- (dim, nh*hd), the same layout as `attn.proj.weight`.
+
+    All three backbones put a LayerScale between the output projection and the residual
+    add, `x = x + ls1(attn(norm1(x)))`, with `ls1.gamma` a learned per-channel vector. The
+    drift is defined in the residual stream, so it has to pass through gamma -- and gamma
+    is far from a scalar (on VGGT-1B, `std/|mean|` runs 6-41x per layer). Folding it into
+    W_O keeps every downstream formula unchanged. A block without LayerScale
+    (`nn.Identity`) gets plain W_O."""
+    W_O = block.attn.proj.weight
+    gamma = getattr(getattr(block, "ls1", None), "gamma", None)
+    if gamma is None:
+        return W_O
+    return W_O * gamma.detach().to(dtype=W_O.dtype, device=W_O.device)[:, None]
+
+
 def bake_M(model):
     """model: a loaded (wired) VGGT aggregator (`models.vggt.load_vggt`'s return).
     Returns (n_blocks, nh, hd, hd) -- one Mahalanobis matrix per (layer, head),
-    sliced from each global block's `attn.proj.weight` ((dim, nh*hd), PyTorch
-    Linear's (out, in) layout -- column h*hd:(h+1)*hd is W_O^h).
+    sliced from each global block's residual projection `diag(gamma) attn.proj.weight`
+    ((dim, nh*hd), PyTorch Linear's (out, in) layout -- column h*hd:(h+1)*hd is W_O^h;
+    see `_residual_projection`).
     Bias is irrelevant (dropped): M_h only ever multiplies difference vectors, and
     `W_O(a) - W_O(b) = W_O_h(a - b)` cancels any additive bias term."""
     Ms = []
     with torch.no_grad():
         for block in global_blocks(model):
-            W_O = block.attn.proj.weight  # (dim, nh*hd)
+            W_O = _residual_projection(block)  # (dim, nh*hd)
             nh = block.attn.num_heads
             hd = W_O.shape[1] // nh
             heads = []

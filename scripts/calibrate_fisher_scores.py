@@ -172,6 +172,16 @@ def main():
         for block in backbone.checkpointable_blocks(model):
             _apply_checkpointing(block)
 
+    # VGGT's camera head detaches its running pose between refinement steps, so a loss on
+    # the final pose would reach the backbone through the last step's delta only. The
+    # cam_pos loss is taken on the sum of the four deltas instead: identical in value,
+    # with every delta live (`ress.models.vggt_camhead`).
+    sum_deltas = backbone.name == "vggt" and args.loss == "cam_pos"
+    if sum_deltas:
+        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+        from ress.models.vggt_camhead import DeltaCollector, check_identity
+
     n_blocks = len(global_blocks(model))
     n_heads = global_blocks(model)[0].attn.num_heads
     scores = torch.zeros((3, n_blocks, n_heads))  # (qkv, layer, head)
@@ -186,8 +196,18 @@ def main():
         not -- they stay bound until reassigned on the next iteration. That alone is enough
         to OOM a large backbone on the third scene.
         """
+        images = scene_data["images"].cuda()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            pred = backbone.predict(model, scene_data["images"].cuda())
+            if sum_deltas:
+                with DeltaCollector(model.camera_head) as coll:
+                    pred = backbone.predict(model, images)
+                # Same value as pred["extrinsics"], but with all four refinement deltas
+                # live in the graph -- see `ress.models.vggt_camhead`.
+                pose = check_identity(model.camera_head, coll.deltas, coll.final)
+                pred["extrinsics"] = pose_encoding_to_extri_intri(
+                    pose, images.shape[-2:])[0][0]
+            else:
+                pred = backbone.predict(model, images)
         depth = pred["depth"].float()
         K = pred["intrinsics"].float()
         Rt = pred["extrinsics"].float()
